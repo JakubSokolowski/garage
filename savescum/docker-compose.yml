@@ -29,7 +29,7 @@ services:
     labels:
       savescum.faults.assert_graceful_shutdown: "true"
       savescum.oracles.log_patterns: "runtime"
-      savescum.oracles.log_pattern.custom: "panicked at,PANIC (internal Garage error),corruption,checksum mismatch,MDB_CORRUPTED,MDB_PANIC,MDB_BAD_RSLOT,MDB_PAGE_NOTFOUND,MDB_INVALID,Cannot open LMDB database,assertion failed"
+      savescum.oracles.log_pattern.custom: "panicked at||PANIC (internal Garage error)||corruption||checksum mismatch||MDB_CORRUPTED||MDB_PANIC||MDB_BAD_RSLOT||MDB_PAGE_NOTFOUND||MDB_INVALID||Cannot open LMDB database||assertion failed"
       savescum.resources: "true"
       savescum.resources.interval_ms: "500"
       savescum.resources.max_fd_growth: "192"
@@ -64,7 +64,7 @@ services:
     labels:
       savescum.faults.assert_graceful_shutdown: "true"
       savescum.oracles.log_patterns: "runtime"
-      savescum.oracles.log_pattern.custom: "panicked at,PANIC (internal Garage error),corruption,checksum mismatch,MDB_CORRUPTED,MDB_PANIC,MDB_BAD_RSLOT,MDB_PAGE_NOTFOUND,MDB_INVALID,Cannot open LMDB database,assertion failed"
+      savescum.oracles.log_pattern.custom: "panicked at||PANIC (internal Garage error)||corruption||checksum mismatch||MDB_CORRUPTED||MDB_PANIC||MDB_BAD_RSLOT||MDB_PAGE_NOTFOUND||MDB_INVALID||Cannot open LMDB database||assertion failed"
       savescum.resources: "true"
       savescum.resources.interval_ms: "500"
       savescum.resources.max_fd_growth: "192"
@@ -99,7 +99,7 @@ services:
     labels:
       savescum.faults.assert_graceful_shutdown: "true"
       savescum.oracles.log_patterns: "runtime"
-      savescum.oracles.log_pattern.custom: "panicked at,PANIC (internal Garage error),corruption,checksum mismatch,MDB_CORRUPTED,MDB_PANIC,MDB_BAD_RSLOT,MDB_PAGE_NOTFOUND,MDB_INVALID,Cannot open LMDB database,assertion failed"
+      savescum.oracles.log_pattern.custom: "panicked at||PANIC (internal Garage error)||corruption||checksum mismatch||MDB_CORRUPTED||MDB_PANIC||MDB_BAD_RSLOT||MDB_PAGE_NOTFOUND||MDB_INVALID||Cannot open LMDB database||assertion failed"
       savescum.resources: "true"
       savescum.resources.interval_ms: "500"
       savescum.resources.max_fd_growth: "192"
