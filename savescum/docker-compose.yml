@@ -1,0 +1,170 @@
+name: garage-v2-crdt-quorum
+
+services:
+  garage1:
+    image: dxflrs/garage:v2.6.0
+    command: ["/garage", "-c", "/etc/garage.toml", "server"]
+    environment:
+      RUST_BACKTRACE: "1"
+      RUST_LOG: "garage=info"
+      NO_COLOR: "1"
+    ports:
+      - "3900"
+      - "3901"
+      - "3903"
+    volumes:
+      - ./garage.toml:/etc/garage.toml:ro
+      - garage1_data:/var/lib/garage
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+          pids: 192
+    healthcheck:
+      test: ["CMD", "/garage", "-c", "/etc/garage.toml", "status"]
+      interval: 250ms
+      timeout: 2s
+      retries: 100
+    labels:
+      savescum.faults.assert_graceful_shutdown: "true"
+      savescum.oracles.log_patterns: "runtime"
+      savescum.oracles.log_pattern.custom: "panicked at,PANIC (internal Garage error),corruption,checksum mismatch,MDB_CORRUPTED,MDB_PANIC,MDB_BAD_RSLOT,MDB_PAGE_NOTFOUND,MDB_INVALID,Cannot open LMDB database,assertion failed"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "192"
+      savescum.resources.max_thread_growth: "64"
+      savescum.resources.max_rss_growth_mib: "128"
+
+  garage2:
+    image: dxflrs/garage:v2.6.0
+    command: ["/garage", "-c", "/etc/garage.toml", "server"]
+    environment:
+      RUST_BACKTRACE: "1"
+      RUST_LOG: "garage=info"
+      NO_COLOR: "1"
+    ports:
+      - "3900"
+      - "3901"
+      - "3903"
+    volumes:
+      - ./garage.toml:/etc/garage.toml:ro
+      - garage2_data:/var/lib/garage
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+          pids: 192
+    healthcheck:
+      test: ["CMD", "/garage", "-c", "/etc/garage.toml", "status"]
+      interval: 250ms
+      timeout: 2s
+      retries: 100
+    labels:
+      savescum.faults.assert_graceful_shutdown: "true"
+      savescum.oracles.log_patterns: "runtime"
+      savescum.oracles.log_pattern.custom: "panicked at,PANIC (internal Garage error),corruption,checksum mismatch,MDB_CORRUPTED,MDB_PANIC,MDB_BAD_RSLOT,MDB_PAGE_NOTFOUND,MDB_INVALID,Cannot open LMDB database,assertion failed"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "192"
+      savescum.resources.max_thread_growth: "64"
+      savescum.resources.max_rss_growth_mib: "128"
+
+  garage3:
+    image: dxflrs/garage:v2.6.0
+    command: ["/garage", "-c", "/etc/garage.toml", "server"]
+    environment:
+      RUST_BACKTRACE: "1"
+      RUST_LOG: "garage=info"
+      NO_COLOR: "1"
+    ports:
+      - "3900"
+      - "3901"
+      - "3903"
+    volumes:
+      - ./garage.toml:/etc/garage.toml:ro
+      - garage3_data:/var/lib/garage
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+          pids: 192
+    healthcheck:
+      test: ["CMD", "/garage", "-c", "/etc/garage.toml", "status"]
+      interval: 250ms
+      timeout: 2s
+      retries: 100
+    labels:
+      savescum.faults.assert_graceful_shutdown: "true"
+      savescum.oracles.log_patterns: "runtime"
+      savescum.oracles.log_pattern.custom: "panicked at,PANIC (internal Garage error),corruption,checksum mismatch,MDB_CORRUPTED,MDB_PANIC,MDB_BAD_RSLOT,MDB_PAGE_NOTFOUND,MDB_INVALID,Cannot open LMDB database,assertion failed"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "192"
+      savescum.resources.max_thread_growth: "64"
+      savescum.resources.max_rss_growth_mib: "128"
+
+  driver:
+    build:
+      context: ./driver
+      dockerfile: Dockerfile
+    environment:
+      GARAGE_NODES: "garage1,garage2,garage3"
+      GARAGE_S3_PORT: "3900"
+      GARAGE_RPC_PORT: "3901"
+      GARAGE_ADMIN_PORT: "3903"
+      GARAGE_ADMIN_TOKEN: "savescum-garage-v2-admin-token"
+      GARAGE_REGION: "garage"
+      GARAGE_BUCKET: "sim-bucket"
+    depends_on:
+      garage1:
+        condition: service_healthy
+      garage2:
+        condition: service_healthy
+      garage3:
+        condition: service_healthy
+    networks:
+      - default
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+          pids: 128
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+      savescum.faults.swarm: "true"
+      savescum.storage.crash_volumes: "true"
+      savescum.faults.power_loss_mode: "mixed"
+      savescum.faults.power_loss_volume_mib: "128"
+      savescum.faults.power_loss_sync_on_setup_complete: "true"
+      savescum.faults.fail_stop_policy: "restart"
+      savescum.faults.initial_delay_ms: "300"
+      savescum.faults.min_interval_ms: "500"
+      savescum.faults.max_interval_ms: "1500"
+      savescum.faults.restart_delay_ms: "250"
+      savescum.faults.sigterm_grace_ms: "5000"
+      savescum.faults.clock_jump_min_ms: "100"
+      savescum.faults.clock_jump_max_ms: "500"
+      savescum.faults.clock_skew_min_ms: "50"
+      savescum.faults.clock_skew_max_ms: "300"
+      savescum.faults.max_concurrent_net_faults: "2"
+      savescum.oracles.log_patterns: "js"
+
+networks:
+  default: {}
+
+volumes:
+  garage1_data:
+    labels:
+      savescum.volume_mib: "128"
+  garage2_data:
+    labels:
+      savescum.volume_mib: "128"
+  garage3_data:
+    labels:
+      savescum.volume_mib: "128"

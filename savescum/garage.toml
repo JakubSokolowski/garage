@@ -1,0 +1,36 @@
+metadata_dir = "/var/lib/garage/meta"
+data_dir = "/var/lib/garage/data"
+
+db_engine = "lmdb"
+lmdb_map_size = "64M"
+
+metadata_fsync = true
+data_fsync = true
+
+replication_factor = 3
+consistency_mode = "consistent"
+
+# 16 KiB blocks so simulation covers inline (<3 KiB), single-block,
+# and multi-block/multipart objects within 128 MiB crash volumes.
+block_size = "16K"
+block_ram_buffer_max = "32M"
+block_max_concurrent_reads = 16
+block_max_concurrent_writes_per_request = 4
+compression_level = 1
+
+disable_scrub = true
+
+rpc_bind_addr = "0.0.0.0:3901"
+rpc_secret = "4425f5c26c5e11581d3223904324dcb5b5d5dfb14e5e7f35e38c595424f5f1e6"
+rpc_ping_timeout_msec = 500
+rpc_timeout_msec = 3000
+
+allow_world_readable_secrets = true
+
+[s3_api]
+s3_region = "garage"
+api_bind_addr = "0.0.0.0:3900"
+
+[admin]
+api_bind_addr = "0.0.0.0:3903"
+admin_token = "savescum-garage-v2-admin-token"
