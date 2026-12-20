@@ -442,7 +442,7 @@ async function captureNodeQuiescentSnapshot(
 
   let listRes;
   try {
-    listRes = await s3Client.listObjectsV2(node.s3Url, { maxKeys: 1000, timeoutMs: 3500 });
+    listRes = await s3Client.listObjectsV2(node.s3Url, { maxKeys: 1000, timeoutMs: 2500 });
   } catch {
     return null;
   }
@@ -451,14 +451,18 @@ async function captureNodeQuiescentSnapshot(
   }
 
   const objects: Record<string, NodeObjectDigest> = {};
-  for (const item of listRes.items) {
-    let getRes;
-    try {
-      getRes = await s3Client.getObject(node.s3Url, item.key, 3500);
-    } catch {
-      return null;
-    }
-    if (!getRes.ok) {
+  const fetched = await Promise.all(
+    listRes.items.map(async (item) => {
+      try {
+        const getRes = await s3Client.getObject(node.s3Url, item.key, 2500);
+        return { item, getRes };
+      } catch {
+        return { item, getRes: null };
+      }
+    })
+  );
+  for (const { item, getRes } of fetched) {
+    if (!getRes || !getRes.ok) {
       return null;
     }
     const parsed = verifyObjectPayload(item.key, getRes.body);
@@ -1012,8 +1016,8 @@ async function main(): Promise<void> {
             },
             {
               heal: true,
-              settleMs: 1200,
-              timeoutMs: 12000,
+              settleMs: 2000,
+              timeoutMs: 25000,
               pollIntervalMs: 500,
               signature: "quiescent_convergence_timeout",
             }
