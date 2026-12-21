@@ -1,5 +1,6 @@
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::sync::Arc;
 
 use futures::stream::*;
@@ -30,6 +31,10 @@ use crate::replication::*;
 use crate::schema::*;
 use crate::sync::*;
 use crate::util::*;
+
+/// Maximum number of single-entry quorum reads done in parallel by a filtered
+/// range read, to resolve entries that were not returned by all replicas
+const RANGE_RESOLVE_CONCURRENCY: usize = 16;
 
 pub struct Table<F: TableSchema, R: TableReplication> {
 	pub system: Arc<System>,
@@ -487,94 +492,52 @@ impl<F: TableSchema, R: TableReplication> Table<F, R> {
 	) -> Result<Vec<F::E>, Error> {
 		let hash = partition_key.hash();
 		let who = self.data.replication.read_nodes(&hash)?;
+		let who = &who;
 
-		let rpc = TableRpc::<F>::ReadRange {
-			partition: partition_key.clone(),
+		let (entries, to_repair) = read_range_merged::<F, _, _, _, _>(
 			begin_sort_key,
 			filter,
 			limit,
 			enumeration_order,
-		};
-
-		let resps = self
-			.system
-			.rpc_helper()
-			.try_call_many(
-				&self.endpoint,
-				&who,
-				rpc,
-				RequestStrategy::with_priority(PRIO_NORMAL)
-					.with_quorum(self.data.replication.read_quorum()?),
-			)
-			.await?;
-
-		let mut ret: BTreeMap<TreeKey, F::E> = BTreeMap::new();
-		let mut to_repair = BTreeSet::new();
-		{
-			let mut all_entries: BTreeMap<TreeKey, Vec<F::E>> = BTreeMap::new();
-			for resp in &resps {
-				if let TableRpc::Update(entries) = resp {
-					for entry_bytes in entries.iter() {
-						let entry = entry_bytes.decode_entry()?;
-						let entry_key = self.data.tree_key(entry.partition_key(), entry.sort_key());
-						all_entries.entry(entry_key).or_default().push(entry);
-					}
-				} else {
-					return Err(Error::unexpected_rpc_message(resp));
-				}
-			}
-			for (entry_key, entries) in all_entries {
-				// Only some nodes store this entry; we must propagate it during repair
-				if entries.len() < resps.len() {
-					to_repair.insert(entry_key.clone());
-				}
-				// Merge all entries for this key together
-				for entry in entries {
-					match ret.get_mut(&entry_key) {
-						Some(e) => {
-							if *e != entry {
-								e.merge(&entry);
-								to_repair.insert(entry_key.clone());
-							}
+			|begin_sort_key, filter, limit| async move {
+				let rpc = TableRpc::<F>::ReadRange {
+					partition: partition_key.clone(),
+					begin_sort_key,
+					filter,
+					limit,
+					enumeration_order,
+				};
+				let resps = self
+					.system
+					.rpc_helper()
+					.try_call_many(
+						&self.endpoint,
+						who,
+						rpc,
+						RequestStrategy::with_priority(PRIO_NORMAL)
+							.with_quorum(self.data.replication.read_quorum()?),
+					)
+					.await?;
+				resps
+					.into_iter()
+					.map(|resp| match resp {
+						TableRpc::Update(entries) => {
+							entries.iter().map(|e| e.decode_entry()).collect()
 						}
-						None => {
-							ret.insert(entry_key.clone(), entry);
-						}
-					}
-				}
-			}
-		}
+						m => Err(Error::unexpected_rpc_message(m)),
+					})
+					.collect()
+			},
+			|sort_key| async move { self.get_internal(partition_key, &sort_key, false).await },
+		)
+		.await?;
 
 		if monotonic_read && !to_repair.is_empty() {
-			let to_repair: Vec<_> = to_repair
-				.into_iter()
-				.map(|k| ret.get(&k).unwrap())
-				.collect();
-			self.repair_on_read(&who, &to_repair).await?;
+			let to_repair: Vec<_> = to_repair.iter().collect();
+			self.repair_on_read(who, &to_repair).await?;
 		}
 
-		// At this point, the `ret` btreemap might contain more than `limit`
-		// items, because nodes might have returned us each `limit` items
-		// but for different keys. We have to take only the first `limit` items
-		// in this map, in the specified enumeration order, for two reasons:
-		// 1. To return to the user no more than the number of items that they requested
-		// 2. To return only items for which we have a read quorum: we do not know
-		//    that we have a read quorum for the items after the first `limit`
-		//    of them
-		let ret_vec = match enumeration_order {
-			EnumerationOrder::Forward => ret
-				.into_iter()
-				.take(limit)
-				.map(|(_k, v)| v)
-				.collect::<Vec<_>>(),
-			EnumerationOrder::Reverse => ret
-				.into_iter()
-				.rev()
-				.take(limit)
-				.map(|(_k, v)| v)
-				.collect::<Vec<_>>(),
-		};
-		Ok(ret_vec)
+		Ok(entries)
 	}
 
 	pub fn get_local(
@@ -638,6 +601,348 @@ impl<F: TableSchema, R: TableReplication> EndpointHandler<TableRpc<F>> for Table
 				Ok(TableRpc::Ok)
 			}
 			m => Err(Error::unexpected_rpc_message(m)),
+		}
+	}
+}
+
+/// Read a range of entries from a quorum of nodes and merge the results.
+///
+/// `read_range` queries a quorum of nodes for at most `limit` entries matching
+/// the filter, starting (inclusively) at the given sort key, and returns the
+/// response of each node. `read_entry` does a quorum read of a single entry.
+///
+/// Returns the entries to give to the caller, and the merged values of the
+/// entries for which the nodes were seen to disagree.
+///
+/// The filter is evaluated by each node on its own version of the entries, which
+/// might be outdated. If a node does not return an entry, it could be that it
+/// doesn't have it, but also that it has a newer version which does not match
+/// the filter (typically, a tombstone). In the second case, we must not return
+/// the outdated version that we got from other nodes. Therefore, when a filter is
+/// given, entries that were not returned by all nodes are read again without
+/// the filter, and the filter is evaluated on the merged value.
+///
+/// This does not find entries for which only the merged value matches the filter,
+/// i.e. that are filtered out by all of the nodes that responded.
+async fn read_range_merged<F, ReadRange, RangeFut, ReadEntry, EntryFut>(
+	mut begin_sort_key: Option<F::S>,
+	filter: Option<F::Filter>,
+	limit: usize,
+	enumeration_order: EnumerationOrder,
+	read_range: ReadRange,
+	read_entry: ReadEntry,
+) -> Result<(Vec<F::E>, Vec<F::E>), Error>
+where
+	F: TableSchema,
+	ReadRange: Fn(Option<F::S>, Option<F::Filter>, usize) -> RangeFut,
+	RangeFut: Future<Output = Result<Vec<Vec<F::E>>, Error>>,
+	ReadEntry: Fn(F::S) -> EntryFut,
+	EntryFut: Future<Output = Result<Option<F::E>, Error>>,
+{
+	let mut ret = vec![];
+	let mut to_repair = vec![];
+	// Last key handled by the previous iteration. As ranges are inclusive,
+	// it will be returned again as the first item of the next one.
+	let mut last_key: Option<Vec<u8>> = None;
+
+	loop {
+		let batch_limit = limit - ret.len() + usize::from(last_key.is_some());
+		let resps = read_range(begin_sort_key.clone(), filter.clone(), batch_limit).await?;
+		let n_resps = resps.len();
+
+		let mut more = resps.iter().any(|entries| entries.len() >= batch_limit);
+
+		// All entries are in the same partition, so they are ordered by sort key.
+		let mut by_key: BTreeMap<Vec<u8>, Vec<F::E>> = BTreeMap::new();
+		for entry in resps.into_iter().flatten() {
+			let key = entry.sort_key().sort_key().to_vec();
+			by_key.entry(key).or_default().push(entry);
+		}
+
+		// `by_key` might contain more than `batch_limit` items, because nodes
+		// might have returned us each `batch_limit` items but for different keys.
+		// We have to take only the first `batch_limit` items, in the specified
+		// enumeration order, because we do not know that we have a read quorum
+		// for the items after them.
+		more |= by_key.len() > batch_limit;
+		let batch: Vec<_> = match enumeration_order {
+			EnumerationOrder::Forward => by_key.into_iter().take(batch_limit).collect(),
+			EnumerationOrder::Reverse => by_key.into_iter().rev().take(batch_limit).collect(),
+		};
+
+		let next_begin = batch
+			.last()
+			.map(|(key, entries)| (key.clone(), entries[0].sort_key().clone()));
+
+		let resolved = futures::stream::iter(
+			batch
+				.into_iter()
+				.filter(|(key, _)| Some(key) != last_key.as_ref()),
+		)
+		.map(|(_, entries)| {
+			let on_all_nodes = entries.len() == n_resps;
+			let reread = (filter.is_some() && !on_all_nodes)
+				.then(|| read_entry(entries[0].sort_key().clone()));
+			async move {
+				let mut entries = entries.into_iter();
+				let mut merged = entries.next().unwrap();
+				let mut differs = !on_all_nodes;
+
+				let reread = match reread {
+					Some(fut) => fut.await?,
+					None => None,
+				};
+				for entry in entries.chain(reread) {
+					if merged != entry {
+						merged.merge(&entry);
+						differs = true;
+					}
+				}
+				Ok::<_, Error>((merged, differs))
+			}
+		})
+		.buffered(RANGE_RESOLVE_CONCURRENCY)
+		.try_collect::<Vec<_>>()
+		.await?;
+
+		for (entry, differs) in resolved {
+			if differs {
+				to_repair.push(entry.clone());
+			}
+			if filter.as_ref().is_none_or(|f| F::matches_filter(&entry, f)) {
+				ret.push(entry);
+			}
+		}
+
+		// Callers consider that the end of the range is reached if they receive
+		// fewer than `limit` items, so if some entries were discarded we have to
+		// continue reading until we have enough of them.
+		match next_begin {
+			Some((key, sort_key)) if more && ret.len() < limit => {
+				last_key = Some(key);
+				begin_sort_key = Some(sort_key);
+			}
+			_ => {
+				// There can be one item too many if `last_key` stopped matching
+				// the filter since the previous iteration.
+				ret.truncate(limit);
+				return Ok((ret, to_repair));
+			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	use futures::executor::block_on;
+
+	use garage_util::crdt::Lww;
+
+	/// An entry whose value is `false` if it was deleted
+	#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+	struct TestEntry {
+		key: String,
+		live: Lww<bool>,
+	}
+
+	impl garage_util::migrate::InitialFormat for TestEntry {}
+
+	impl Crdt for TestEntry {
+		fn merge(&mut self, other: &Self) {
+			self.live.merge(&other.live);
+		}
+	}
+
+	impl Entry<EmptyKey, String> for TestEntry {
+		fn partition_key(&self) -> &EmptyKey {
+			&EmptyKey
+		}
+		fn sort_key(&self) -> &String {
+			&self.key
+		}
+	}
+
+	struct TestTable;
+
+	impl TableSchema for TestTable {
+		const TABLE_NAME: &'static str = "test";
+		type P = EmptyKey;
+		type S = String;
+		type E = TestEntry;
+		type Filter = DeletedFilter;
+
+		fn matches_filter(entry: &TestEntry, filter: &DeletedFilter) -> bool {
+			filter.apply(!entry.live.get())
+		}
+	}
+
+	type Node = BTreeMap<String, TestEntry>;
+
+	fn node(entries: &[(&str, u64, bool)]) -> Node {
+		entries
+			.iter()
+			.map(|(key, ts, live)| {
+				let entry = TestEntry {
+					key: key.to_string(),
+					live: Lww::raw(*ts, *live),
+				};
+				(entry.key.clone(), entry)
+			})
+			.collect()
+	}
+
+	/// Same behavior as `TableData::read_range`
+	fn node_range(
+		node: &Node,
+		begin: Option<&String>,
+		filter: Option<DeletedFilter>,
+		limit: usize,
+		order: EnumerationOrder,
+	) -> Vec<TestEntry> {
+		let matches = |e: &&TestEntry| filter.is_none_or(|f| TestTable::matches_filter(e, &f));
+		match order {
+			EnumerationOrder::Forward => node
+				.values()
+				.filter(|e| begin.is_none_or(|b| e.key >= *b))
+				.filter(matches)
+				.take(limit)
+				.cloned()
+				.collect(),
+			EnumerationOrder::Reverse => node
+				.values()
+				.rev()
+				.filter(|e| begin.is_none_or(|b| e.key <= *b))
+				.filter(matches)
+				.take(limit)
+				.cloned()
+				.collect(),
+		}
+	}
+
+	/// Returns the keys that were listed and those to be repaired
+	fn list(
+		nodes: &[Node],
+		filter: Option<DeletedFilter>,
+		limit: usize,
+		order: EnumerationOrder,
+	) -> (Vec<String>, Vec<String>) {
+		let (ret, to_repair) = block_on(read_range_merged::<TestTable, _, _, _, _>(
+			None,
+			filter,
+			limit,
+			order,
+			|begin, filter, limit| async move {
+				Ok(nodes
+					.iter()
+					.map(|n| node_range(n, begin.as_ref(), filter, limit, order))
+					.collect())
+			},
+			|key| async move {
+				Ok(nodes
+					.iter()
+					.filter_map(|n| n.get(&key).cloned())
+					.reduce(|mut a, b| {
+						a.merge(&b);
+						a
+					}))
+			},
+		))
+		.unwrap();
+		let keys = |v: Vec<TestEntry>| v.into_iter().map(|e| e.key).collect();
+		(keys(ret), keys(to_repair))
+	}
+
+	const LIVE: Option<DeletedFilter> = Some(DeletedFilter::NotDeleted);
+
+	#[test]
+	fn filtered_range_hides_entry_deleted_on_one_node() {
+		let stale = node(&[("a", 1, true), ("b", 1, true), ("c", 1, true)]);
+		let fresh = node(&[("a", 1, true), ("b", 2, false), ("c", 1, true)]);
+		for nodes in [[stale.clone(), fresh.clone()], [fresh, stale]] {
+			let (ret, to_repair) = list(&nodes, LIVE, 10, EnumerationOrder::Forward);
+			assert_eq!(ret, ["a", "c"]);
+			assert_eq!(to_repair, ["b"]);
+		}
+	}
+
+	#[test]
+	fn filtered_range_keeps_entry_missing_on_one_node() {
+		let nodes = [node(&[("a", 1, true)]), node(&[])];
+		let (ret, to_repair) = list(&nodes, LIVE, 10, EnumerationOrder::Forward);
+		assert_eq!(ret, ["a"]);
+		assert_eq!(to_repair, ["a"]);
+	}
+
+	#[test]
+	fn unfiltered_range_returns_tombstones() {
+		let nodes = [node(&[("a", 1, true)]), node(&[("a", 2, false)])];
+		let (ret, _) = list(&nodes, None, 10, EnumerationOrder::Forward);
+		assert_eq!(ret, ["a"]);
+	}
+
+	#[test]
+	fn filtered_range_respects_limit_if_entries_change_during_read() {
+		// First read: a and b are listed, but b is found to be deleted.
+		// Second read, starting at b: it is not returned anymore.
+		let batches = std::cell::RefCell::new(vec![
+			vec![
+				node(&[("a", 1, true), ("b", 1, true)]),
+				node(&[("a", 1, true), ("c", 1, true)]),
+			],
+			vec![node(&[("c", 1, true), ("d", 1, true)]); 2],
+		]);
+		let (ret, _) = block_on(read_range_merged::<TestTable, _, _, _, _>(
+			None,
+			LIVE,
+			2,
+			EnumerationOrder::Forward,
+			|_, _, _| {
+				let nodes = batches.borrow_mut().remove(0);
+				async move {
+					Ok(nodes
+						.into_iter()
+						.map(|n| n.into_values().collect())
+						.collect())
+				}
+			},
+			|key| async move { Ok(node(&[("b", 2, false)]).remove(&key)) },
+		))
+		.unwrap();
+		let keys: Vec<_> = ret.iter().map(|e| e.key.as_str()).collect();
+		assert_eq!(keys, ["a", "c"]);
+	}
+
+	#[test]
+	fn filtered_range_is_not_cut_short_by_deleted_entries() {
+		let keys: Vec<String> = (0..12).map(|i| format!("{:02}", i)).collect();
+		// All possible choices of which of the keys were deleted, on which node
+		for deleted in 0u32..(1 << 12) {
+			let is_deleted = |i: usize| deleted & (1 << i) != 0;
+			let mut nodes = [Node::new(), Node::new()];
+			for (i, key) in keys.iter().enumerate() {
+				for (n, node) in nodes.iter_mut().enumerate() {
+					let live = if is_deleted(i) && i % 2 == n {
+						Lww::raw(2, false)
+					} else {
+						Lww::raw(1, true)
+					};
+					let key = key.clone();
+					node.insert(key.clone(), TestEntry { key, live });
+				}
+			}
+			let mut expected: Vec<String> = (0..12)
+				.filter(|i| !is_deleted(*i))
+				.map(|i| keys[i].clone())
+				.collect();
+			for order in [EnumerationOrder::Forward, EnumerationOrder::Reverse] {
+				for limit in [1, 2, 3, 5, 12, 20] {
+					let (ret, _) = list(&nodes, LIVE, limit, order);
+					assert_eq!(ret, expected[..std::cmp::min(limit, expected.len())]);
+				}
+				expected.reverse();
+			}
 		}
 	}
 }
