@@ -147,7 +147,8 @@ services:
       savescum.faults.min_interval_ms: "500"
       savescum.faults.max_interval_ms: "1500"
       savescum.faults.restart_delay_ms: "250"
-      savescum.faults.sigterm_grace_ms: "5000"
+      # Garage's S3/RPC graceful shutdown connection-drain deadline is hardcoded to 10.00s.
+      savescum.faults.sigterm_grace_ms: "12000"
       savescum.faults.clock_jump_min_ms: "100"
       savescum.faults.clock_jump_max_ms: "500"
       savescum.faults.clock_skew_min_ms: "50"
