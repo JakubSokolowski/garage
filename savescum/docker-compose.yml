@@ -2,7 +2,9 @@ name: garage-v2-crdt-quorum
 
 services:
   garage1:
-    image: dxflrs/garage:v2.6.0
+    build:
+      context: ..
+      dockerfile: savescum/garage.Dockerfile
     command: ["/garage", "-c", "/etc/garage.toml", "server"]
     environment:
       RUST_BACKTRACE: "1"
@@ -37,7 +39,9 @@ services:
       savescum.resources.max_rss_growth_mib: "128"
 
   garage2:
-    image: dxflrs/garage:v2.6.0
+    build:
+      context: ..
+      dockerfile: savescum/garage.Dockerfile
     command: ["/garage", "-c", "/etc/garage.toml", "server"]
     environment:
       RUST_BACKTRACE: "1"
@@ -72,7 +76,9 @@ services:
       savescum.resources.max_rss_growth_mib: "128"
 
   garage3:
-    image: dxflrs/garage:v2.6.0
+    build:
+      context: ..
+      dockerfile: savescum/garage.Dockerfile
     command: ["/garage", "-c", "/etc/garage.toml", "server"]
     environment:
       RUST_BACKTRACE: "1"
