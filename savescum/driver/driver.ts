@@ -732,6 +732,11 @@ async function main(): Promise<void> {
           reportVerdict(verdict, "list_objects_consistent");
           if (verdict.status === "ok" && outcome.kind === "ok") {
             sdk.reachable("list_ok");
+            // Report when the invariant was really checked, i.e. when a confirmed-deleted key could
+            // have been listed, so that its absence of failures is not vacuous.
+            if (oracle.confirmedDeletedKeys().length > 0) {
+              sdk.always("no_delete_resurrection", true);
+            }
           }
         },
       },
