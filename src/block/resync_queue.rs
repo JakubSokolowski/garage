@@ -372,6 +372,35 @@ impl DeferredWorker {
 	}
 }
 
+impl Drop for DeferredWorker {
+	fn drop(&mut self) {
+		self.rx_deferred.close();
+		while let Ok(item) = self.rx_deferred.try_recv() {
+			self.push(item);
+		}
+		if !self.items.is_empty() {
+			let batch: Vec<(Hash, u64)> = self.items.drain().collect();
+			match self.manager.resync.idxqueue.lock() {
+				Ok(mut idxqueue) => {
+					if let Err(e) = idxqueue.put_many(&batch) {
+						error!(
+							"Failed to flush {} deferred resync queue items on shutdown: {}",
+							batch.len(),
+							e
+						);
+					}
+				}
+				Err(_) => {
+					error!(
+						"Failed to flush {} deferred resync queue items on shutdown: queue mutex poisoned",
+						batch.len()
+					);
+				}
+			}
+		}
+	}
+}
+
 #[async_trait]
 impl Worker for DeferredWorker {
 	fn name(&self) -> String {

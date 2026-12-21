@@ -1,0 +1,25 @@
+FROM rust:1.95-bookworm AS builder
+
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock README.md ./
+COPY src ./src
+COPY fuzz ./fuzz
+
+ENV GIT_VERSION=v2.6.0-eval
+ENV CARGO_PROFILE_RELEASE_LTO=off
+
+RUN cargo build --release --locked --bin garage --no-default-features --features bundled-libs,lmdb,metrics
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV RUST_BACKTRACE=1
+ENV RUST_LOG=garage=info
+
+COPY --from=builder /src/target/release/garage /garage
+
+CMD ["/garage", "server"]

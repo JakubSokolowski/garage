@@ -167,14 +167,27 @@ impl BlockResyncManager {
 	}
 
 	pub(crate) fn put_to_resync_after_deferred(&self, hash: &Hash, delay: Duration) {
+		let when = now_msec() + delay.as_millis() as u64;
 		if let Some(tx_deferred) = self.tx_deferred.load().as_ref() {
-			let when = now_msec() + delay.as_millis() as u64;
 			trace!("Put resync_queue (deferred): {} {:?}", when, hash);
-			tx_deferred
-				.send(DeferredItem { when, hash: *hash })
-				.unwrap();
+			if tx_deferred.send(DeferredItem { when, hash: *hash }).is_ok() {
+				return;
+			}
+			debug!(
+				"Deferred resync worker channel closed, inserting {:?} into resync queue directly",
+				hash
+			);
 		} else {
-			warn!("tx_deferred not ready");
+			warn!(
+				"tx_deferred not ready, inserting {:?} into resync queue directly",
+				hash
+			);
+		}
+		if let Err(e) = self.put_to_resync_at_or_later(hash, when) {
+			error!(
+				"Failed to add block {:?} to resync queue directly: {}",
+				hash, e
+			);
 		}
 	}
 
@@ -191,15 +204,38 @@ impl BlockResyncManager {
 		hash: Hash,
 		delay: Duration,
 	) {
-		if let Some(tx_deferred) = self.tx_deferred.load_full() {
-			tx.on_commit(move || {
-				let when = now_msec() + delay.as_millis() as u64;
+		let tx_deferred = self.tx_deferred.load_full();
+		let idxqueue = self.idxqueue.clone();
+		let notify = self.notify.clone();
+		tx.on_commit(move || {
+			let when = now_msec() + delay.as_millis() as u64;
+			if let Some(tx_deferred) = tx_deferred {
 				trace!("Put resync_queue (deferred): {} {:?}", when, hash);
-				tx_deferred.send(DeferredItem { when, hash }).unwrap();
-			});
-		} else {
-			warn!("tx_deferred not ready");
-		}
+				if tx_deferred.send(DeferredItem { when, hash }).is_ok() {
+					return;
+				}
+				debug!(
+					"Deferred resync worker channel closed, inserting {:?} into resync queue directly",
+					hash
+				);
+			} else {
+				warn!(
+					"tx_deferred not ready, inserting {:?} into resync queue directly",
+					hash
+				);
+			}
+			match idxqueue
+				.lock()
+				.unwrap()
+				.put_to_resync_at_or_later(&hash, when)
+			{
+				Ok(()) => notify.notify_waiters(),
+				Err(e) => error!(
+					"Failed to add block {:?} to resync queue directly: {}",
+					hash, e
+				),
+			}
+		});
 	}
 
 	async fn resync_iter(&self, manager: &BlockManager) -> Result<ResyncIterResult, db::Error> {
@@ -546,5 +582,70 @@ impl Worker for ResyncWorker {
 		};
 
 		WorkerState::Busy
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+
+	fn make_resync_manager(
+		tmp_dir: &mktemp::Temp,
+	) -> (db::Db, db::TypedTree<Hash, ResyncEntry>, BlockResyncManager) {
+		let db = db::open_db(
+			&tmp_dir.to_path_buf(),
+			db::Engine::Lmdb,
+			&db::OpenOpt::default(),
+		)
+		.expect("failed to open temporary lmdb database");
+		let queue = db
+			.open_typed_tree::<Hash, ResyncEntry, _>("block_local_resync_queue_v2")
+			.unwrap();
+		let persister = PersisterShared::new(&tmp_dir.to_path_buf(), "resync_cfg");
+		let resync = BlockResyncManager {
+			persister,
+			notify: Arc::new(Notify::new()),
+			idxqueue: Arc::new(Mutex::new(IndexedQueue::load(queue.clone()).unwrap())),
+			tx_deferred: ArcSwapOption::new(None),
+		};
+		(db, queue, resync)
+	}
+
+	#[test]
+	fn put_to_resync_after_commit_falls_back_when_deferred_channel_closed() {
+		let tmp_dir = mktemp::Temp::new_dir().unwrap();
+		let (db, queue, resync) = make_resync_manager(&tmp_dir);
+
+		let (tx_deferred, rx_deferred) = tokio::sync::mpsc::unbounded_channel();
+		resync.tx_deferred.store(Some(Arc::new(tx_deferred)));
+		// Simulate DeferredWorker exiting during graceful shutdown while an
+		// in-flight transaction commits.
+		drop(rx_deferred);
+
+		let hash = Hash::from([7u8; 32]);
+		db.transaction(|tx| {
+			resync.put_to_resync_after_commit(tx, hash, Duration::from_secs(1));
+			Ok::<_, db::TxError<()>>(())
+		})
+		.unwrap();
+
+		assert_eq!(resync.queue_len(), 1);
+		assert!(queue.get(&hash).unwrap().is_some());
+	}
+
+	#[test]
+	fn put_to_resync_after_deferred_falls_back_when_deferred_channel_closed() {
+		let tmp_dir = mktemp::Temp::new_dir().unwrap();
+		let (_db, queue, resync) = make_resync_manager(&tmp_dir);
+
+		let (tx_deferred, rx_deferred) = tokio::sync::mpsc::unbounded_channel();
+		resync.tx_deferred.store(Some(Arc::new(tx_deferred)));
+		drop(rx_deferred);
+
+		let hash = Hash::from([9u8; 32]);
+		resync.put_to_resync_after_deferred(&hash, Duration::from_secs(0));
+
+		assert_eq!(resync.queue_len(), 1);
+		assert!(queue.get(&hash).unwrap().is_some());
 	}
 }
